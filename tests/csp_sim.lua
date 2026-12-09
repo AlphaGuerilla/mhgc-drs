@@ -1,0 +1,195 @@
+-- Runs dist/mhgc_drs.lua against a stub of the CSP online-script API and simulates a race.
+-- luajit tests/csp_sim.lua   (after python3 tools/bundle.py)
+-- Checks: the script loads, locks DRS without a right, unlocks with one, and counts violations.
+
+local failures = 0
+local function check(cond, msg) if not cond then failures = failures + 1; print('FAIL ' .. msg) else print('ok   ' .. msg) end end
+
+local function run(opts)
+  opts = opts or {}
+  local logs = {}
+  local zonesIni = opts.zones or { ZONE_0 = { 0.855, 0.901, 0.116 } }   -- Imola
+  local cars, simState = {}, nil
+  local crossingCbs, eventCbs, sessionCbs = {}, {}, {}
+  local lockCalls, penalties, sent = {}, {}, {}
+  -- physical DRS model for car 0: available in a zone unless locked; polarity per opts.blockValue
+  local blockValue = opts.blockValue
+  if blockValue == nil then blockValue = true end
+  local locked = false
+
+  for i = 0, (opts.cars or 3) - 1 do
+    cars[i] = { index = i, splinePosition = 0.5, lapCount = 3, isInPitlane = false, isConnected = true,
+                isRemote = i ~= 0, drsActive = false, drsAvailable = false, sessionID = i }
+  end
+  simState = { raceSessionType = 3, leaderLapCount = opts.leaderLaps or 3, time = 100000, currentSessionTime = 600000,
+               carsCount = opts.cars or 3, isReplayActive = false, isInMainMenu = false }
+
+  local env = setmetatable({}, { __index = _G })
+  env.vec2 = function(x, y) return { x = x, y = y } end
+  env.rgbm = function(r, g, b, m) return { r, g, b, m } end
+  env.ui = setmetatable({ Font = { Title = 6 } }, { __index = function() return function() end end })
+  env.script = {}
+  local ini = { get = function(_, s, k, d)
+    local z = zonesIni[s]; if not z then return d end
+    return ({ DETECTION = z[1], START = z[2], END = z[3] })[k] or d end }
+  env.ac = {
+    SessionType = { Practice = 1, Qualify = 2, Race = 3 },
+    PenaltyType = { SlowDown = 3, TeleportToPits = 2, BlackFlag = 4 },
+    StructItem = setmetatable({}, { __index = function() return function() return 'x' end end }),
+    configValues = function(layout)
+      local out = {}
+      for k, v in pairs(layout) do out[k] = v end
+      for k, v in pairs(opts.cfg or {}) do out[k] = v end
+      return out
+    end,
+    log = function(s) logs[#logs + 1] = s end,
+    warn = function(s) logs[#logs + 1] = 'W ' .. s end,
+    getSim = function() return simState end,
+    getCar = function(i) return cars[i] end,
+    getUI = function() return { windowSize = { x = 1920, y = 1080 } } end,
+    getDriverName = function(i) return 'Driver' .. i end,
+    getTrackFullID = function() return 'imola' end,
+    INIConfig = { trackData = function() return ini end },
+    onTrackPointCrossed = function(_, p, cb) crossingCbs[#crossingCbs + 1] = { p = p, cb = cb } end,
+    onSessionStart = function(cb) sessionCbs[#sessionCbs + 1] = cb end,
+    OnlineEvent = function(layout, cb) local key = layout[1]; eventCbs[#eventCbs + 1] = cb
+      return function(msg) sent[#sent + 1] = msg; return true end end,
+    sendChatMessage = function() return true end,
+  }
+  if opts.noLock then
+    env.physics = { allowed = function() return true end, setCarPenalty = function(t, p) penalties[#penalties + 1] = { t, p } end }
+  else
+    env.physics = {
+      allowed = function() return true end,
+      allowCarDRS = function(i, v) lockCalls[#lockCalls + 1] = v; locked = (v == blockValue) end,
+      setCarDRS = function(i, v) if not v then cars[0].drsActive = false end end,
+      setCarPenalty = function(t, p) penalties[#penalties + 1] = { t, p } end,
+    }
+  end
+
+  local f = assert(loadfile('dist/mhgc_drs.lua'))
+  setfenv(f, env)
+  f()
+  local S = env.script
+
+  local function inZone(p)
+    for _, z in pairs(zonesIni) do
+      local a, b = z[2], z[3]
+      local d = (p - a) % 1
+      if d < (b - a) % 1 then return true end
+    end
+    return false
+  end
+
+  -- step the world: dt seconds; positions given as functions of session time
+  local function step(dt, wantOpen)
+    simState.time = simState.time + dt * 1000
+    simState.currentSessionTime = simState.currentSessionTime + dt * 1000
+    for i = 0, simState.carsCount - 1 do
+      local c = cars[i]
+      local p0 = c.splinePosition
+      local p1 = (opts.pos(i, simState.currentSessionTime / 1000)) % 1
+      for _, x in ipairs(crossingCbs) do
+        local d = (x.p - p0) % 1
+        local s = (p1 - p0) % 1
+        if s > 0 and s < 0.05 and d > 0 and d <= s then
+          x.cb(i, simState.time - dt * 1000 * (1 - d / s))
+        end
+      end
+      c.splinePosition = p1
+    end
+    local car = cars[0]
+    car.drsAvailable = inZone(car.splinePosition) and not locked
+    if wantOpen and car.drsAvailable then car.drsActive = true end
+    if not inZone(car.splinePosition) then car.drsActive = false end   -- closes after the zone (braking)
+    if locked then car.drsActive = false end
+    S.update(dt)
+    S.drawUI()
+  end
+
+  return { step = step, cars = cars, logs = logs, lockCalls = lockCalls, penalties = penalties,
+           sent = sent, sim = simState, sessionCbs = sessionCbs }
+end
+
+-- Imola lap ≈ 90 s: spline speed 1/90 per s. Car 0 follows car 1 by `gap` seconds.
+local function racePos(gap0)
+  return function(i, t)
+    local offsets = { [0] = gap0, [1] = 0, [2] = -3 }
+    return (t - (offsets[i] or 0)) / 90
+  end
+end
+
+-- 1) within 1 s: right granted, DRS opens in the zone, no violation
+do
+  local w = run({ pos = racePos(0.6) })
+  local opened = false
+  for k = 1, 90 * 60 do w.step(1 / 60, true); if w.cars[0].drsActive then opened = true end end
+  check(opened, 'gap 0.6 s: DRS opened in the zone')
+  local v = 0; for _, l in ipairs(w.logs) do if l:find('violation', 1, true) then v = v + 1 end end
+  check(v == 0, 'gap 0.6 s: 0 violations')
+  local own = false; for _, l in ipairs(w.logs) do if l:find('own detection', 1, true) and l:find('RIGHT', 1, true) then own = true end end
+  check(own, 'gap 0.6 s: log shows own detection with right')
+end
+
+-- 2) gap 1.5 s: DRS stays shut for the whole lap, with 10 tries per zone pass
+do
+  local w = run({ pos = racePos(1.5) })
+  local opened = false
+  for k = 1, 90 * 60 * 2 do w.step(1 / 60, true); if w.cars[0].drsActive then opened = true end end
+  check(not opened, 'gap 1.5 s: DRS never opened over 2 laps (lock works)')
+  check(#w.lockCalls >= 1 and w.lockCalls[1] == true, 'first lock call uses allowCarDRS(0, true)')
+end
+
+-- 3) wrong polarity: auto mode flips and then blocks
+do
+  local w = run({ pos = racePos(1.5), blockValue = false })
+  local openedLate = false
+  for k = 1, 90 * 60 * 2 do
+    w.step(1 / 60, true)
+    if k > 90 * 60 and w.cars[0].drsActive then openedLate = true end
+  end
+  local flipped = false; for _, l in ipairs(w.logs) do if l:find('switching polarity', 1, true) then flipped = true end end
+  check(flipped, 'wrong polarity detected and switched')
+  check(not openedLate, 'after the switch DRS stays shut on lap 2')
+end
+
+-- 4) no lock API: penalty mode, warning then penalty
+do
+  local w = run({ pos = racePos(1.5), noLock = true })
+  for k = 1, 90 * 60 * 3 do w.step(1 / 60, true) end
+  check(#w.penalties >= 1, ('no lock api: penalty after warning (%d penalties)'):format(#w.penalties))
+  local warned = false; for _, l in ipairs(w.logs) do if l:find('warning', 1, true) then warned = true end end
+  check(warned, 'no lock api: first violation is a warning')
+end
+
+-- 5) before lap 2 of the leader: no right even inside 1 s
+do
+  local w = run({ pos = racePos(0.5), leaderLaps = 1 })
+  local opened = false
+  for k = 1, 90 * 60 do w.step(1 / 60, true); if w.cars[0].drsActive then opened = true end end
+  check(not opened, 'leader on lap 1: DRS stays shut')
+end
+
+-- 6) practice: free in the zone
+do
+  local w = run({ pos = racePos(5) })
+  w.sim.raceSessionType = 1
+  for _, cb in ipairs(w.sessionCbs) do cb(0, false) end
+  local opened = false
+  for k = 1, 90 * 60 do w.step(1 / 60, true); if w.cars[0].drsActive then opened = true end end
+  check(opened, 'practice: DRS free in the zone')
+end
+
+-- 7) Zandvoort file with the broken ZONE_0: loads 2 zones and warns
+do
+  local w = run({ pos = racePos(0.6), zones = { ZONE_0 = { 0, 0, 0.0284631 }, ZONE_1 = { 0.534509, 0.608524, 0.715244 }, ZONE_2 = { 0.78029, 0.904444, 0.0648246 } } })
+  local loaded, warned = false, false
+  for _, l in ipairs(w.logs) do
+    if l:find('2 zones from drs_zones.ini', 1, true) then loaded = true end
+    if l:find('ZONE_0', 1, true) and l:find('skipped', 1, true) then warned = true end
+  end
+  check(loaded, 'zandvoort: 2 zones loaded'); check(warned, 'zandvoort: ZONE_0 skipped with a warning')
+end
+
+print(failures == 0 and 'ALL OK' or (failures .. ' FAILED'))
+os.exit(failures == 0 and 0 or 1)

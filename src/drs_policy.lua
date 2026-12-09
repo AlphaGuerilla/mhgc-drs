@@ -43,8 +43,12 @@ function Policy:update(t, allowed, open)
   local actions = {}
   if allowed then self.lastAllowedT = t end
 
+  -- DRS opened legally may stay open after the right ends (it closes on braking, as in AC).
+  if open and allowed then self.legalOpen = true end
+  if not open then self.legalOpen = false end
+
   if self.cfg.mode == 'block' then
-    local wantLock = not allowed
+    local wantLock = not allowed and not self.legalOpen
     if wantLock ~= self.locked then
       actions[#actions + 1] = { kind = wantLock and 'lock' or 'unlock' }
       self.locked = wantLock

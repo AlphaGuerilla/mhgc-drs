@@ -70,6 +70,11 @@ function Engine:onLap(car, completedLaps)
   if completedLaps > self.leaderLaps then self.leaderLaps = completedLaps end
 end
 
+-- Set the leader's completed laps directly (from the sim's leader lap count).
+function Engine:setLeaderLaps(n)
+  if n and n > self.leaderLaps then self.leaderLaps = n end
+end
+
 function Engine:drsEnabled()
   if self.cfg.disabled or self.suspended then return false end
   if self.session == 'practice' then return self.cfg.freeInPractice end
