@@ -69,6 +69,23 @@ X=1
   eq(warnings[1]:find('ZONE_2', 1, true) ~= nil, true)
 end)
 
+local function readZones(name)
+  local f = assert(io.open('tests/zones/' .. name .. '.ini'))
+  local zones, warnings = Z.parseIni(f:read('*a'))
+  f:close()
+  return zones, warnings
+end
+
+test('cup tracks: zone files from the game (10.12.)', function()
+  local z, w = readZones('zandvoort_euroracers')
+  eq(#z, 2, 'broken ZONE_0 skipped'); eq(z[1].name, 'ZONE_1'); eq(z[2].name, 'ZONE_2')
+  eq(#w, 1); eq(w[1]:find('ZONE_0', 1, true) ~= nil, true)
+  eq(Z.activeZoneAt(z, 0.95), 2); eq(Z.activeZoneAt(z, 0.01), 2, 'main straight wraps the line')
+  eq(Z.activeZoneAt(z, 0.65), 1); eq(Z.activeZoneAt(z, 0.30), nil)
+  local i, wi = readZones('imola'); eq(#i, 1); eq(#wi, 0)
+  local s, ws = readZones('spa'); eq(#s, 2); eq(#ws, 0)
+end)
+
 test('zone checks', function()
   eq(#Z.check(Z.zone(0.95, 0.02, 0.18)), 0)
   eq(#Z.check(Z.zone(0.10, 0.05, 0.20)) > 0, true, 'detection inside activation')

@@ -82,10 +82,23 @@ function M.parseIni(text)
       warnings[#warnings + 1] = item.name .. ': DETECTION, START and END must all be numbers'
     end
   end
-  for i, z in ipairs(zones) do
-    for _, w in ipairs(M.check(z)) do warnings[#warnings + 1] = z.name .. ': ' .. w end
+  -- A zone that fails the checks is left out (and reported), so one bad entry in a track's
+  -- file never breaks the others. Example: zandvoort_euroracers ZONE_0 = 0 / 0 / 0.028.
+  local valid = {}
+  for _, z in ipairs(zones) do
+    local problems = M.check(z)
+    for _, w in ipairs(problems) do warnings[#warnings + 1] = z.name .. ': ' .. w .. ' (zone skipped)' end
+    if #problems == 0 then valid[#valid + 1] = z end
   end
-  return zones, warnings
+  for i = 1, #valid do
+    for j = i + 1, #valid do
+      local a, b = valid[i], valid[j]
+      if M.inActivation(a, b.start) or M.inActivation(b, a.start) then
+        warnings[#warnings + 1] = a.name .. ' and ' .. b.name .. ': activation areas overlap'
+      end
+    end
+  end
+  return valid, warnings
 end
 
 function M.zone(detection, start, finish, name)
