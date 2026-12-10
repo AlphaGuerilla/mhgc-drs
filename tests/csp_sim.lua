@@ -12,6 +12,8 @@ local function run(opts)
   local cars, simState = {}, nil
   local crossingCbs, eventCbs, sessionCbs = {}, {}, {}
   local lockCalls, penalties, sent = {}, {}, {}
+  local closes = 0
+  local lastPress = -1e9
   -- physical DRS model for car 0: available in a zone unless locked; polarity per opts.blockValue
   local blockValue = opts.blockValue
   if blockValue == nil then blockValue = true end
@@ -56,12 +58,15 @@ local function run(opts)
       return function(msg) sent[#sent + 1] = msg; return true end end,
     sendChatMessage = function() return true end,
   }
+  if not opts.noClose then
+    env.ac.setDRS = function(v) if not v then cars[0].drsActive = false; closes = closes + 1 end end
+  end
   if opts.noLock then
     env.physics = { allowed = function() return true end, setCarPenalty = function(t, p) penalties[#penalties + 1] = { t, p } end }
   else
     env.physics = {
-      allowed = function() return true end,
-      allowCarDRS = function(i, v) lockCalls[#lockCalls + 1] = v; locked = (v == blockValue) end,
+      allowed = function() return opts.physicsAllowed ~= false end,
+      allowCarDRS = function(i, v) lockCalls[#lockCalls + 1] = v; if not opts.lockNoop then locked = (v == blockValue) end end,
       setCarDRS = function(i, v) if not v then cars[0].drsActive = false end end,
       setCarPenalty = function(t, p) penalties[#penalties + 1] = { t, p } end,
     }
@@ -100,14 +105,17 @@ local function run(opts)
     end
     local car = cars[0]
     car.drsAvailable = inZone(car.splinePosition) and not locked
-    if wantOpen and car.drsAvailable then car.drsActive = true end
+    -- The DRS button is a press, not a hold: one press per second while wanting DRS.
+    if wantOpen and car.drsAvailable and simState.time - lastPress >= 1000 then
+      car.drsActive = true; lastPress = simState.time
+    end
     if not inZone(car.splinePosition) then car.drsActive = false end   -- closes after the zone (braking)
     if locked then car.drsActive = false end
     S.update(dt)
     S.drawUI()
   end
 
-  return { step = step, cars = cars, logs = logs, lockCalls = lockCalls, penalties = penalties,
+  return { closes = function() return closes end, step = step, cars = cars, logs = logs, lockCalls = lockCalls, penalties = penalties,
            sent = sent, sim = simState, sessionCbs = sessionCbs }
 end
 
@@ -140,22 +148,17 @@ do
   check(#w.lockCalls >= 1 and w.lockCalls[1] == true, 'first lock call uses allowCarDRS(0, true)')
 end
 
--- 3) wrong polarity: auto mode flips and then blocks
+-- 3) wrong lock polarity: closing still keeps DRS shut in the race
 do
   local w = run({ pos = racePos(1.5), blockValue = false })
-  local openedLate = false
-  for k = 1, 90 * 60 * 2 do
-    w.step(1 / 60, true)
-    if k > 90 * 60 and w.cars[0].drsActive then openedLate = true end
-  end
-  local flipped = false; for _, l in ipairs(w.logs) do if l:find('switching polarity', 1, true) then flipped = true end end
-  check(flipped, 'wrong polarity detected and switched')
-  check(not openedLate, 'after the switch DRS stays shut on lap 2')
+  local openFrames = 0
+  for k = 1, 90 * 60 * 2 do w.step(1 / 60, true); if w.cars[0].drsActive then openFrames = openFrames + 1 end end
+  check(openFrames == 0, ('wrong polarity: DRS never stays open (%d frames)'):format(openFrames))
 end
 
 -- 4) no lock API: penalty mode, warning then penalty
 do
-  local w = run({ pos = racePos(1.5), noLock = true })
+  local w = run({ pos = racePos(1.5), noLock = true, noClose = true })
   for k = 1, 90 * 60 * 3 do w.step(1 / 60, true) end
   check(#w.penalties >= 1, ('no lock api: penalty after warning (%d penalties)'):format(#w.penalties))
   local warned = false; for _, l in ipairs(w.logs) do if l:find('warning', 1, true) then warned = true end end
@@ -189,6 +192,33 @@ do
     if l:find('ZONE_0', 1, true) and l:find('skipped', 1, true) then warned = true end
   end
   check(loaded, 'zandvoort: 2 zones loaded'); check(warned, 'zandvoort: ZONE_0 skipped with a warning')
+end
+
+-- 8) the 10.12. test: lock is a no-op (no physics permission), the session changes from practice
+--    to race and the sim still reports practice when the change is announced. DRS must stay
+--    shut in the race through ac.setDRS(false), with no violations.
+do
+  local w = run({ pos = racePos(5), physicsAllowed = false, lockNoop = true })
+  w.sim.raceSessionType = 1
+  for k = 1, 90 * 60 do w.step(1 / 60, true) end
+  local practiceOpen = false
+  for k = 1, 90 * 60 do w.step(1 / 60, true); if w.cars[0].drsActive then practiceOpen = true end end
+  for _, cb in ipairs(w.sessionCbs) do cb(0, false) end      -- announced while type is still 1
+  w.sim.raceSessionType = 3                                  -- sim catches up a moment later
+  local raceOpenFrames = 0
+  for k = 1, 90 * 60 * 2 do w.step(1 / 60, true); if w.cars[0].drsActive then raceOpenFrames = raceOpenFrames + 1 end end
+  local switched, blocked, viol = false, 0, 0
+  for _, l in ipairs(w.logs) do
+    if l:find('session: race', 1, true) then switched = true end
+    if l:find('blocked DRS attempt', 1, true) then blocked = blocked + 1 end
+    if l:find('violation', 1, true) then viol = viol + 1 end
+  end
+  check(practiceOpen, 'no physics permission: practice DRS still free')
+  check(switched, 'session change to race detected by polling')
+  check(raceOpenFrames == 0, ('race: DRS never stays open (%d frames)'):format(raceOpenFrames))
+  check(blocked >= 2, ('race: attempts blocked via ac.setDRS (%d)'):format(blocked))
+  check(viol == 0, 'race: blocked attempts are not violations')
+  if os.getenv('DBG') then for _, l in ipairs(w.logs) do print('  ' .. l) end end
 end
 
 print(failures == 0 and 'ALL OK' or (failures .. ' FAILED'))

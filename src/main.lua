@@ -1,13 +1,13 @@
 -- MHGC DRS: CSP online script (entry point).
 -- Delivered by the server in the welcome message's CSP extra options:
---   [SCRIPT_MHGC_DRS]
+--   [SCRIPT_...]          (literally "...": CSP numbers these sections SCRIPT_0, SCRIPT_1, ...)
 --   SCRIPT = 'https://.../mhgc_drs.lua'
 --   REQUIRED = 0
 -- Every function of the CSP API used here was checked against CSP 0.2.11's
 -- extension/internal/lua-sdk/ac_online_script/lib.lua. Anything that may be missing is
 -- called through `has()` so an older CSP falls back instead of crashing.
 
-local VERSION = '0.2.0'
+local VERSION = '0.2.1'
 
 local Z = require('drs_zones')
 local R = require('drs_rules')
@@ -27,7 +27,7 @@ local cfg = ac.configValues({
   penalty = 'slowdown',   -- slowdown | pits | blackflag | none
   penaltySeconds = 5,     -- slowdown: seconds of gas cut
   graceS = 0.3,
-  lockPolarity = 'auto',  -- auto | true | false : value of physics.allowCarDRS() that blocks DRS
+  lockPolarity = 'true',  -- true | false : value of physics.allowCarDRS() that blocks DRS
   zones = '',             -- override: 'det,start,end;det,start,end' (spline 0..1); empty = drs_zones.ini
   skipZones = '',         -- names to ignore, e.g. 'ZONE_0'
   hudY = 0.06,            -- HUD vertical position as share of screen height
@@ -101,10 +101,11 @@ local api = {
 
 -- Lock polarity: which value of allowCarDRS() blocks DRS. The 0.2.11 docs say `false`
 -- disallows; CSP 0.3.0p649 notes a bug in that argument and public server scripts pass `true`
--- to block. 'auto' starts with `true` and flips once if DRS stays usable while locked.
+-- to block. The lock is only a first line: it needs physics permission from the track, which
+-- the cup tracks do not give (test 10.12.: physics.allowed = false). The block that always
+-- works is closing DRS with ac.setDRS(false) the moment it opens without a right.
 local blockValue = true
 if cfg.lockPolarity == 'false' or cfg.lockPolarity == false then blockValue = false end
-local polarityChecked = (cfg.lockPolarity ~= 'auto')
 
 local function sessionKind()
   local t = sim.raceSessionType
@@ -205,19 +206,24 @@ local function pollCrossings()
   end
 end
 
-if ac.onSessionStart then
-  ac.onSessionStart(function()
+-- Session changes: the session type is polled every frame, because at the moment
+-- ac.onSessionStart fires the sim can still report the previous session (seen 10.12.:
+-- practice -> race was logged as "practice").
+local sessionType = sim.raceSessionType
+local function checkSession()
+  if sim.raceSessionType ~= sessionType then
+    sessionType = sim.raceSessionType
     engine:setSession(sessionKind())
     policy:reset()
-    log('session start: %s', engine.session)
-  end)
+    log('session: %s (type %d)', engine.session, sessionType)
+  end
 end
 
 -- ------------------------------------------------------------------ enforcement
 local lockSent = nil
 local lockedSince = nil
 local function applyLock(lock)
-  if not api.lock then return end
+  if not (api.lock and api.physicsAllowed) then lockSent = lock; return end
   local value = lock and blockValue or (not blockValue)
   physics.allowCarDRS(0, value)
   lockSent = lock
@@ -230,20 +236,28 @@ local function penalise()
   local name = PENALTY[tostring(cfg.penalty)]
   if not (api.penalty and name and ac.PenaltyType[name]) then return false end
   local param = (name == 'SlowDown') and tonumber(cfg.penaltySeconds) or -1
-  physics.setCarPenalty(ac.PenaltyType[name], param)
-  return true
+  return pcall(physics.setCarPenalty, ac.PenaltyType[name], param)
+end
+
+-- Close own DRS now. ac.setDRS is a car-control call that works without physics permission;
+-- physics.setCarDRS only where the track allows scripted physics.
+local function closeDRS()
+  if api.setDRS then pcall(ac.setDRS, false) end
+  if api.setCarDRS and api.physicsAllowed then pcall(physics.setCarDRS, 0, false) end
 end
 
 local message, messageUntil = nil, 0
 local function show(text, seconds) message, messageUntil = text, nowS() + (seconds or 4) end
 
 local prevZone = nil
+local prevOpen = false
 local violationsLog = {}
 
 function script.update(dt)
   if sim.isReplayActive or sim.isInMainMenu then return end
   local car = ac.getCar(0)
   if car == nil then return end
+  checkSession()
   engine:setLeaderLaps(sim.leaderLapCount)
   if not api.crossing then pollCrossings() end
 
@@ -251,22 +265,25 @@ function script.update(dt)
   if prevZone and zone ~= prevZone then engine:onZoneExit(0, prevZone) end
   prevZone = zone
 
-  local allowed = (zone ~= nil) and engine:allowed(0, zone)
+  local allowed = (zone ~= nil) and not car.isInPitlane and engine:allowed(0, zone)
   local open = car.drsActive
-
-  -- Auto polarity: DRS actually opened while locked for over 0.5 s -> the lock value is wrong.
-  -- (Based on drsActive, not drsAvailable, because what drsAvailable reports under a lock is unverified.)
-  if not polarityChecked and lockSent == true and open and not policy.legalOpen and lockedSince
-      and nowS() - lockedSince > 0.5 then
-    blockValue = not blockValue
-    polarityChecked = true
-    warn('lock had no effect, switching polarity: allowCarDRS(0, %s) now blocks', tostring(blockValue))
-    applyLock(true)
+  if open ~= prevOpen then
+    if cfg.debug then
+      log('DRS %s: zone %s, allowed %s, session %s, lap %d', open and 'opened' or 'closed',
+        tostring(zone), tostring(allowed), engine.session, car.lapCount)
+    end
+    prevOpen = open
   end
 
   for _, a in ipairs(policy:update(nowS(), allowed, open)) do
     if a.kind == 'lock' then applyLock(true)
     elseif a.kind == 'unlock' then applyLock(false)
+    elseif a.kind == 'close' then
+      closeDRS()
+      if not a.repeat_ then
+        show('DRS NOT ALLOWED', 2)
+        log('blocked DRS attempt #%d (zone %s, lap %d)', a.n, tostring(zone), car.lapCount)
+      end
     else
       local penalised = false
       if a.kind == 'penalty' then penalised = penalise() end
@@ -279,10 +296,6 @@ function script.update(dt)
     end
   end
 
-  -- Belt and braces: if DRS is open while it should be locked (lock failed or lagged), close it.
-  if cfg.mode == 'block' and open and lockSent == true and not policy.legalOpen then
-    if api.setCarDRS then physics.setCarDRS(0, false) elseif api.setDRS then ac.setDRS(false) end
-  end
 end
 
 -- ------------------------------------------------------------------ HUD
@@ -305,6 +318,7 @@ local function hudState()
     return 'off', 'DRS DISABLED'
   end
   if car.drsActive then return 'open', 'DRS OPEN' end
+  if car.isInPitlane then return 'off', 'DRS' end
   local zone = Z.activeZoneAt(zones, car.splinePosition)
   if zone and engine:allowed(0, zone) then return 'ready', 'DRS AVAILABLE' end
   local r = engine:right(0)
@@ -344,7 +358,7 @@ function script.drawUI()
     local lines = {
       ('MHGC DRS %s  zones %d (%s)  session %s'):format(VERSION, #zones, zoneSource, engine.session),
       ('leader laps %d  enabled %s  scripts %d/%d'):format(engine.leaderLaps, tostring(engine:drsEnabled()), n, total + 1),
-      ('lock api %s  value %s  checked %s  physics.allowed %s'):format(tostring(api.lock), tostring(blockValue), tostring(polarityChecked), tostring(api.physicsAllowed)),
+      ('lock api %s  value %s  physics.allowed %s  blocked %d'):format(tostring(api.lock), tostring(blockValue), tostring(api.physicsAllowed), policy.blocked),
       ('drsAvailable %s  drsActive %s  violations %d'):format(tostring(ac.getCar(0).drsAvailable), tostring(ac.getCar(0).drsActive), policy.violations),
     }
     for _, s in ipairs(lines) do
@@ -361,4 +375,4 @@ log('api: lock=%s setCarDRS=%s setDRS=%s crossing=%s penalty=%s chat=%s physics.
   tostring(api.lock), tostring(api.setCarDRS), tostring(api.setDRS), tostring(api.crossing), tostring(api.penalty),
   tostring(api.chat), tostring(api.physicsAllowed), tostring(cfg.mode), tostring(cfg.lockPolarity))
 if #zones == 0 then warn('no DRS zones: script idle') end
-if not api.lock and cfg.mode == 'block' then warn('physics.allowCarDRS missing: falling back to penalty mode'); policy.cfg.mode = 'penalty' end
+if not api.lock and not api.setDRS and cfg.mode == 'block' then warn('no way to lock or close DRS: falling back to penalty mode'); policy.cfg.mode = 'penalty' end

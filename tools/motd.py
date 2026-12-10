@@ -18,7 +18,7 @@ SEPARATOR = '\t' * 32 + '$CSP0:'
 
 
 def options_text(url, settings):
-    lines = ['[SCRIPT_MHGC_DRS]', f"SCRIPT = '{url}'", 'REQUIRED = 0']
+    lines = ['[SCRIPT_...]', f"SCRIPT = '{url}'", 'REQUIRED = 0']
     for key, value in settings:
         lines.append(f'{key} = {value}')
     return '\n'.join(lines) + '\n'
