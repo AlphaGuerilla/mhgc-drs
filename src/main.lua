@@ -7,11 +7,12 @@
 -- extension/internal/lua-sdk/ac_online_script/lib.lua. Anything that may be missing is
 -- called through `has()` so an older CSP falls back instead of crashing.
 
-local VERSION = '0.2.1'
+local VERSION = '0.3.0'
 
 local Z = require('drs_zones')
 local R = require('drs_rules')
 local P = require('drs_policy')
+local G = require('start_guard')
 
 -- ------------------------------------------------------------------ config
 -- Keys in the [SCRIPT_...] section (lowerCamelCase as the CSP docs advise).
@@ -31,6 +32,8 @@ local cfg = ac.configValues({
   zones = '',             -- override: 'det,start,end;det,start,end' (spline 0..1); empty = drs_zones.ini
   skipZones = '',         -- names to ignore, e.g. 'ZONE_0'
   hudY = 0.06,            -- HUD vertical position as share of screen height
+  jumpGuard = true,       -- warn before an accidental jump start (race start)
+  jumpWarnKmh = 1.0,      -- speed before the start that triggers the warning
   debug = false,          -- extra HUD lines and log
 })
 
@@ -88,6 +91,7 @@ local engine = R.new({
   freeInPractice = cfg.freeInPractice, freeInQuali = cfg.freeInQuali, disabled = cfg.disabled,
 }, zones)
 local policy = P.new({ mode = cfg.mode, warnings = cfg.warnings, graceS = cfg.graceS })
+local guard = G.new({ warnKmh = tonumber(cfg.jumpWarnKmh) or 1.0 })
 
 local api = {
   lock = has(physics, 'allowCarDRS'),
@@ -160,6 +164,18 @@ local sendViolation = ac.OnlineEvent({
   end
 end)
 
+local sendStartWarn = ac.OnlineEvent({
+  ac.StructItem.key('mhgcDrsJ1'),
+  speed = ac.StructItem.uint16(),   -- km/h x 10
+  before = ac.StructItem.uint16(),  -- seconds before the start x 10
+  jumped = ac.StructItem.boolean(),
+}, function(sender, msg)
+  if sender ~= nil and sender.index ~= 0 then
+    log('JUMP START %s car %d (%s): %.1f km/h, %.1f s before the start', msg.jumped and 'likely' or 'warning',
+      sender.index, ac.getDriverName(sender.index) or '?', msg.speed / 10, msg.before / 10)
+  end
+end)
+
 sendHello({ version = VERSION }, true)
 
 -- ------------------------------------------------------------------ crossings
@@ -215,6 +231,7 @@ local function checkSession()
     sessionType = sim.raceSessionType
     engine:setSession(sessionKind())
     policy:reset()
+    guard:reset()
     log('session: %s (type %d)', engine.session, sessionType)
   end
 end
@@ -251,6 +268,7 @@ local function show(text, seconds) message, messageUntil = text, nowS() + (secon
 
 local prevZone = nil
 local prevOpen = false
+local jumpWarning = false
 local violationsLog = {}
 
 function script.update(dt)
@@ -260,6 +278,24 @@ function script.update(dt)
   checkSession()
   engine:setLeaderLaps(sim.leaderLapCount)
   if not api.crossing then pollCrossings() end
+
+  -- Jump-start guard (race start only). The server's START_RULE still decides the penalty.
+  if cfg.jumpGuard then
+    local tts = sim.timeToSessionStart
+    local ttsS = (tts ~= nil and tts >= 0) and tts / 1000 or -1
+    for _, a in ipairs(guard:update(sim.time / 1000, ttsS, car.speedKmh, engine.session == 'race')) do
+      if a == 'warn_on' then
+        jumpWarning = true
+        warn('jump start warning #%d: moving %.1f km/h, %.1f s before the start', guard.warnings, car.speedKmh, ttsS)
+        sendStartWarn({ speed = math.floor(car.speedKmh * 10 + 0.5), before = math.floor(ttsS * 10 + 0.5), jumped = false })
+      elseif a == 'warn_off' then
+        jumpWarning = false
+      elseif a == 'jump' then
+        warn('still moving at the start after a warning: likely jump start (server decides the penalty)')
+        sendStartWarn({ speed = math.floor(car.speedKmh * 10 + 0.5), before = 0, jumped = true })
+      end
+    end
+  end
 
   local zone = Z.activeZoneAt(zones, car.splinePosition)
   if prevZone and zone ~= prevZone then engine:onZoneExit(0, prevZone) end
@@ -326,8 +362,19 @@ local function hudState()
   return 'off', 'DRS'
 end
 
+local function drawJumpWarning(size)
+  local w, h = 520, 90
+  local x, y = (size.x - w) / 2, size.y * 0.32
+  local blink = (math.floor(os.clock() * 4) % 2 == 0)
+  ui.drawRectFilled(vec2(x, y), vec2(x + w, y + h), blink and rgbm(0.85, 0.05, 0.05, 0.95) or rgbm(0.5, 0.0, 0.0, 0.95), 8)
+  ui.pushFont(ui.Font.Huge)
+  ui.drawTextClipped('STOP - JUMP START', vec2(x, y), vec2(x + w, y + h), rgbm(1, 1, 1, 1), vec2(0.5, 0.5))
+  ui.popFont()
+end
+
 function script.drawUI()
   local size = ac.getUI().windowSize
+  if jumpWarning then drawJumpWarning(size) end
   local w, h = 230, 40
   local x, y = (size.x - w) / 2, size.y * cfg.hudY
   local state, label = hudState()

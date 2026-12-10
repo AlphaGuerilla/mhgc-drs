@@ -346,6 +346,45 @@ test('opening within grace stays legal while open', function()
   eq(kinds(p:update(11.5, false, true)), '', 'still open later: legal')
 end)
 
+-- ---------------------------------------------------------------- start guard
+local G = require('start_guard')
+local function acts(a) return table.concat(a, ',') end
+
+test('start guard: spawn settle is ignored', function()
+  local g = G.new()
+  eq(acts(g:update(0.0, 60, 0.5, true)), '', 'settle wobble at spawn')
+  eq(acts(g:update(1.0, 59, 0.48, true)), '')
+  eq(g.warnings, 0)
+end)
+
+test('start guard: rolling before the start warns, stopping clears', function()
+  local g = G.new()
+  g:update(0, 60, 0, true)
+  eq(acts(g:update(10, 50, 0.8, true)), '', 'below 1 km/h')
+  eq(acts(g:update(11, 49, 1.5, true)), 'warn_on')
+  eq(acts(g:update(11.1, 48.9, 2.0, true)), '', 'once')
+  eq(acts(g:update(12, 48, 0.1, true)), 'warn_off')
+  eq(g.warnings, 1); eq(g.jumped, false)
+end)
+
+test('start guard: still moving at the start = jump', function()
+  local g = G.new()
+  g:update(0, 60, 0, true)
+  g:update(55, 0.5, 3, true)
+  eq(acts(g:update(55.6, -0.1, 10, true)), 'warn_off,jump')
+  eq(acts(g:update(56, -0.5, 30, true)), '', 'after the start: nothing')
+end)
+
+test('start guard: normal start and other sessions stay quiet', function()
+  local g = G.new()
+  g:update(0, 60, 0, true)
+  eq(acts(g:update(59.9, 0.1, 0, true)), '')
+  eq(acts(g:update(60.3, -0.3, 0.3, true)), '')
+  eq(acts(g:update(61, -1, 20, true)), '')
+  local q = G.new()
+  eq(acts(q:update(10, 30, 50, false)), '', 'practice')
+end)
+
 test('notify mode never penalises and never locks', function()
   local p = P.new({ mode = 'notify', warnings = 0 })
   for i = 1, 3 do

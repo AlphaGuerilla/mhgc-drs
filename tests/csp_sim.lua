@@ -221,5 +221,31 @@ do
   if os.getenv('DBG') then for _, l in ipairs(w.logs) do print('  ' .. l) end end
 end
 
+-- 9) jump-start guard: rolling 20 s before the start warns; a clean start stays quiet
+do
+  local w = run({ pos = function(i, t) return 0.5 end })
+  w.sim.timeToSessionStart = 60000
+  local function tick(n, speed)
+    for k = 1, n do
+      w.sim.timeToSessionStart = w.sim.timeToSessionStart - 1000 / 60
+      w.cars[0].speedKmh = speed
+      w.step(1 / 60, false)
+    end
+  end
+  tick(60 * 10, 0)            -- 10 s parked
+  tick(60 * 2, 3)             -- creeping at 3 km/h
+  tick(60 * 3, 0)             -- stops
+  tick(60 * 44, 0)            -- waits for the lights (until ~1 s before)
+  w.sim.timeToSessionStart = -500
+  tick(60, 40)                -- clean start after the lights
+  local warns, jumps = 0, 0
+  for _, l in ipairs(w.logs) do
+    if l:find('jump start warning', 1, true) then warns = warns + 1 end
+    if l:find('likely jump start', 1, true) then jumps = jumps + 1 end
+  end
+  check(warns == 1, ('jump guard: one warning for creeping (%d)'):format(warns))
+  check(jumps == 0, 'jump guard: clean start is not a jump')
+end
+
 print(failures == 0 and 'ALL OK' or (failures .. ' FAILED'))
 os.exit(failures == 0 and 0 or 1)

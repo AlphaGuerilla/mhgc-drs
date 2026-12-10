@@ -9,7 +9,7 @@ import re
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SRC = ROOT / 'src'
 OUT = ROOT / 'dist' / 'mhgc_drs.lua'
-MODULES = ['drs_zones', 'drs_rules', 'drs_policy']
+MODULES = ['drs_zones', 'drs_rules', 'drs_policy', 'start_guard']
 
 
 def main():

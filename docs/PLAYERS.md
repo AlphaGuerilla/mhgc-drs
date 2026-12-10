@@ -10,7 +10,8 @@ Nothing to install. Custom Shaders Patch 0.2.5 or newer loads the DRS rules from
 - **DRS** (grey) – no right in this zone; DRS is locked.
 - Practice and qualifying: free use in every zone.
 - The gap under the box is your gap at the last detection point.
-- If DRS opens without a right (should not happen while locked): first time a warning, after that a penalty.
+- DRS opened without a right is closed at once ("DRS NOT ALLOWED").
+- Race start: if your car starts rolling before the lights go out, a flashing **STOP - JUMP START** appears. Stop at once; the server still gives its own penalty for a real jump start.
 
 ## Suomeksi
 Mitään ei asenneta. Custom Shaders Patch 0.2.5 tai uudempi lataa DRS-säännöt palvelimelta, kun liityt.
@@ -22,4 +23,5 @@ Mitään ei asenneta. Custom Shaders Patch 0.2.5 tai uudempi lataa DRS-säännö
 - **DRS** (harmaa) – ei oikeutta tällä alueella; DRS on lukittu.
 - Harjoitus ja aika-ajo: vapaa käyttö kaikilla alueilla.
 - Laatikon alla oleva luku on erosi viimeisessä tunnistuspisteessä.
-- Jos DRS aukeaa ilman oikeutta (ei pitäisi lukittuna): ensimmäisellä kerralla varoitus, sen jälkeen rangaistus.
+- Ilman oikeutta avattu DRS suljetaan heti ("DRS NOT ALLOWED").
+- Kisan lähtö: jos auto alkaa rullata ennen kuin valot sammuvat, ruutuun tulee vilkkuva **STOP - JUMP START**. Pysäytä heti; palvelin antaa silti oman rangaistuksensa oikeasta varaslähdöstä.

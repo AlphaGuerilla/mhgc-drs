@@ -33,6 +33,8 @@ The section name is literally `[SCRIPT_...]`: CSP numbers these sections itself;
 | lockPolarity | true | value of physics.allowCarDRS that blocks (only used where the track allows scripted physics) |
 | zones | (track file) | override zones: `det,start,end;det,start,end` (spline 0–1) |
 | skipZones | – | zone names to ignore, e.g. `ZONE_0` |
+| jumpGuard | 1 | race start: flashing STOP - JUMP START when the car moves before the lights go out (the server's START_RULE still decides the penalty) |
+| jumpWarnKmh | 1.0 | speed that triggers the jump-start warning |
 | debug | 0 | extra HUD lines; more log |
 
 Zones come from the track's `data/drs_zones.ini`. Broken zones are skipped with a warning (zandvoort_euroracers ZONE_0).
