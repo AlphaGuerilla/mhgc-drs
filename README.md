@@ -2,7 +2,7 @@
 
 Realistic DRS rules for Assetto Corsa club races on a plain acServer, delivered as a CSP online script (players install nothing). Built for the MHGC Marlboro Masters cup (Formula RSS 3 V6). Standalone: no other tools or services needed.
 
-Status: 0.2.0 – online script complete, simulated against a stub of the CSP API; first in-game test pending.
+Status: 0.2.1 – tested in game 10.12. (local CM server, Zandvoort, CSP 0.2.11): practice DRS free, race 17/17 unallowed openings closed within 8 ms, 0 violations.
 
 - Organiser guide: `docs/ORGANIZER.md` · Players (EN/FI): `docs/PLAYERS.md`
 - Script for the server: `dist/mhgc_drs.lua` (built by `python3 tools/bundle.py`)

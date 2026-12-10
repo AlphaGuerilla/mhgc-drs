@@ -8,7 +8,6 @@ The server delivers the script to every player through the welcome message (MOTD
 3. Restart the server; it reads the MOTD when it starts.
 4. Check: `python3 tools/motd.py --decode motd.txt` shows the options inside.
 
-Local test instead: Content Manager → Server → preset → welcome message, the same text.
 
 ## Content Manager server (local or own PC)
 CM rewrites the welcome message and turns tabs into spaces, so the encoded text does not work there. Use CM's own field instead: preset → Main → Custom Shaders Patch → Minimum version (Auto-fill) → **Extra options**, and paste the plain options:
