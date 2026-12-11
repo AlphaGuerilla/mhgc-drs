@@ -7,7 +7,7 @@
 -- extension/internal/lua-sdk/ac_online_script/lib.lua. Anything that may be missing is
 -- called through `has()` so an older CSP falls back instead of crashing.
 
-local VERSION = '0.3.0'
+local VERSION = '0.3.1'
 
 local Z = require('drs_zones')
 local R = require('drs_rules')
@@ -270,12 +270,29 @@ local prevZone = nil
 local prevOpen = false
 local jumpWarning = false
 local violationsLog = {}
+local pitLogged = false
+
+-- Pit limiter diagnostics (server extra option [PITS_SPEED_LIMITER] SPEED_KMH).
+local function pitInfo(car)
+  local ok, r = pcall(function()
+    return ('pits limit %s km/h, forced %s, car limiter %s, in action %s'):format(
+      tostring(sim.pitsSpeedLimit), tostring(sim.isPitsSpeedLimiterForced),
+      tostring(car and car.speedLimiter), tostring(car and car.speedLimiterInAction))
+  end)
+  return ok and r or ('pits info error: ' .. tostring(r))
+end
 
 function script.update(dt)
   if sim.isReplayActive or sim.isInMainMenu then return end
   local car = ac.getCar(0)
   if car == nil then return end
   checkSession()
+  if car.isInPitlane and not pitLogged then
+    pitLogged = true
+    log('pit lane: %s, speed %.1f km/h', pitInfo(car), car.speedKmh)
+  elseif not car.isInPitlane then
+    pitLogged = false
+  end
   engine:setLeaderLaps(sim.leaderLapCount)
   if not api.crossing then pollCrossings() end
 
@@ -407,6 +424,7 @@ function script.drawUI()
       ('leader laps %d  enabled %s  scripts %d/%d'):format(engine.leaderLaps, tostring(engine:drsEnabled()), n, total + 1),
       ('lock api %s  value %s  physics.allowed %s  blocked %d'):format(tostring(api.lock), tostring(blockValue), tostring(api.physicsAllowed), policy.blocked),
       ('drsAvailable %s  drsActive %s  violations %d'):format(tostring(ac.getCar(0).drsAvailable), tostring(ac.getCar(0).drsActive), policy.violations),
+      pitInfo(ac.getCar(0)),
     }
     for _, s in ipairs(lines) do
       ui.drawTextClipped(s, vec2(x - 120, line), vec2(x + w + 120, line + 16), COLORS.dim, vec2(0.5, 0))
@@ -417,6 +435,7 @@ end
 
 -- ------------------------------------------------------------------ startup log
 log('MHGC DRS %s loaded: track %s, %d zones from %s, session %s', VERSION, ac.getTrackFullID('/'), #zones, zoneSource, engine.session)
+log('startup: %s', pitInfo(ac.getCar(0)))
 for _, w in ipairs(zoneWarnings) do warn('zone: %s', w) end
 log('api: lock=%s setCarDRS=%s setDRS=%s crossing=%s penalty=%s chat=%s physics.allowed=%s; mode=%s polarity=%s',
   tostring(api.lock), tostring(api.setCarDRS), tostring(api.setDRS), tostring(api.crossing), tostring(api.penalty),
