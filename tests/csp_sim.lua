@@ -274,21 +274,32 @@ do
   check(last(a, 's7'):find('gap 0.980 ahead s4 -> RIGHT', 1, true), 'trace: a late exact time that flips the decision is logged')
 end
 
--- 11) penalty banner: says what the black and white flag means, counts down, confirms and logs
+-- 11) penalty banner, replaying what the club server did on 28.12.: 2/3 at the jump start, one
+--     less at every line, 2/0 when crossing the line in the pit lane, and 2/0 for good after it.
 do
   local w = run({ cars = 2 })
-  check(not w.ui():find('DRIVE-THROUGH', 1, true), 'penalty: nothing shown without the car fields')
   local c = w.cars[0]
-  c.currentPenaltyType, c.currentPenaltyParameter = 1, 3
-  check(w.ui():find('DRIVE-THROUGH: 3 LAPS LEFT', 1, true), 'penalty: drive-through with laps left')
-  c.currentPenaltyParameter = 1
-  check(w.ui():find('DRIVE-THROUGH: PIT THIS LAP', 1, true), 'penalty: last lap')
-  c.currentPenaltyType, c.currentPenaltyParameter, c.isInPitlane = 0, 0, true
-  check(w.ui():find('PENALTY SERVED', 1, true), 'penalty: served in the pit lane')
-  local n = 0; for _, l in ipairs(w.logs) do if l:find('penalty: type', 1, true) then n = n + 1 end end
-  check(n == 3, 'penalty: every change is logged once')
-  w.sim.time, w.sim.raceFlagType = w.sim.time + 10000, 8
-  check(w.ui():find('PENALTY: DRIVE THROUGH THE PITS', 1, true), 'penalty: flag alone is enough')
+  local function at(kind, param, lane, speed)
+    c.currentPenaltyType, c.currentPenaltyParameter, c.isInPitlane, c.speedKmh = kind, param, lane or false, speed or 150
+    w.sim.time = w.sim.time + 100
+    return w.ui()
+  end
+  local function has(text, what) return text:find(what, 1, true) ~= nil end
+  check(not has(w.ui(), 'DRIVE-THROUGH'), 'penalty: nothing shown without the car fields')
+  at(0, 0)
+  check(has(at(2, 3), 'DRIVE-THROUGH: 3 LAPS LEFT'), 'penalty: type 2 is a drive-through, parameter is laps')
+  check(has(at(2, 2), 'DRIVE-THROUGH: 2 LAPS LEFT'), 'penalty: counts down')
+  check(has(at(2, 1), 'PIT THIS LAP'), 'penalty: last lap')
+  check(has(at(2, 1, true, 80), 'DO NOT STOP'), 'penalty: in the pit lane')
+  check(has(at(2, 0, true, 80), 'DO NOT STOP'), 'penalty: line crossed in the pit lane')
+  check(has(at(2, 0, false, 90), 'PENALTY SERVED'), 'penalty: served on leaving the pit lane')
+  w.sim.time = w.sim.time + 6000
+  check(not has(at(2, 0), 'PENALTY') and not has(at(2, 0), 'DRIVE-THROUGH'), 'penalty: text goes away although the game stays at 2/0')
+  check(has(at(2, 3), '3 LAPS LEFT'), 'penalty: a new one after serving is shown')
+  at(2, 3, true, 80); at(2, 3, true, 0)
+  check(has(at(2, 3, false, 80), '3 LAPS LEFT'), 'penalty: a pit stop does not count as serving')
+  check(has(at(2, 0), 'PIT NOW'), 'penalty: 0 laps left and not served')
+  check(not has(at(0, 0), 'DRIVE-THROUGH'), 'penalty: cleared by the game')
 end
 
 print(failures == 0 and 'ALL OK' or (failures .. ' FAILED'))
