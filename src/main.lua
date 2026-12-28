@@ -7,7 +7,7 @@
 -- extension/internal/lua-sdk/ac_online_script/lib.lua. Anything that may be missing is
 -- called through `has()` so an older CSP falls back instead of crashing.
 
-local VERSION = '0.3.4'
+local VERSION = '0.3.5'
 
 local Z = require('drs_zones')
 local R = require('drs_rules')
@@ -410,9 +410,9 @@ end
 -- The game shows a penalty only as a black and white flag. Say in words what it wants.
 -- Read only: the server gives and clears the penalty.
 -- Measured on the club server 28.12. (START_RULE 2): a drive-through reads as type 2 (the SDK
--- calls 2 TeleportToPits) with the laps left as parameter: 3, 2, 1, one less at every line
--- crossing. After serving it stays at 2/0, the same as an unserved one on its last lap, so
--- serving is recognised from driving through the pit lane without stopping.
+-- calls 2 TeleportToPits). The parameter counts the current lap too: at 3 the game itself says
+-- "2 laps remaining", at 1 it says 0, so the text here is parameter - 1. On leaving the pit
+-- lane after serving it drops to 0 and the type stays at 2 for the rest of the race.
 local pen = { key = nil, active = false, laps = 0, served = false, servedUntil = 0, inLane = nil, stopped = false, flag = nil }
 
 local function watchPenalty()
@@ -454,9 +454,10 @@ local function penaltyText()
   if not pen.active then return nil end
   if pen.served then return sim.time / 1000 < pen.servedUntil and 'PENALTY SERVED' or nil end
   if pen.inLane and pen.entered and not pen.stopped then return 'DRIVE-THROUGH: DO NOT STOP' end
-  if pen.laps > 1 then return ('DRIVE-THROUGH: %d LAPS LEFT'):format(pen.laps) end
+  if pen.laps > 2 then return ('DRIVE-THROUGH: %d LAPS LEFT'):format(pen.laps - 1) end
+  if pen.laps == 2 then return 'DRIVE-THROUGH: 1 LAP LEFT' end
   if pen.laps == 1 then return 'DRIVE-THROUGH: PIT THIS LAP' end
-  return 'DRIVE-THROUGH: PIT NOW'
+  return nil   -- 0: the game no longer asks for it
 end
 
 local function drawPenalty(size)

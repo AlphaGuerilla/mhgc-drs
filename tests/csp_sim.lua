@@ -287,18 +287,18 @@ do
   local function has(text, what) return text:find(what, 1, true) ~= nil end
   check(not has(w.ui(), 'DRIVE-THROUGH'), 'penalty: nothing shown without the car fields')
   at(0, 0)
-  check(has(at(2, 3), 'DRIVE-THROUGH: 3 LAPS LEFT'), 'penalty: type 2 is a drive-through, parameter is laps')
-  check(has(at(2, 2), 'DRIVE-THROUGH: 2 LAPS LEFT'), 'penalty: counts down')
+  check(has(at(2, 3), 'DRIVE-THROUGH: 2 LAPS LEFT'), 'penalty: same number as the game (parameter 3 = 2 laps left)')
+  check(has(at(2, 2), 'DRIVE-THROUGH: 1 LAP LEFT'), 'penalty: counts down')
   check(has(at(2, 1), 'PIT THIS LAP'), 'penalty: last lap')
   check(has(at(2, 1, true, 80), 'DO NOT STOP'), 'penalty: in the pit lane')
   check(has(at(2, 0, true, 80), 'DO NOT STOP'), 'penalty: line crossed in the pit lane')
   check(has(at(2, 0, false, 90), 'PENALTY SERVED'), 'penalty: served on leaving the pit lane')
   w.sim.time = w.sim.time + 6000
   check(not has(at(2, 0), 'PENALTY') and not has(at(2, 0), 'DRIVE-THROUGH'), 'penalty: text goes away although the game stays at 2/0')
-  check(has(at(2, 3), '3 LAPS LEFT'), 'penalty: a new one after serving is shown')
+  check(has(at(2, 3), '2 LAPS LEFT'), 'penalty: a new one after serving is shown')
   at(2, 3, true, 80); at(2, 3, true, 0)
-  check(has(at(2, 3, false, 80), '3 LAPS LEFT'), 'penalty: a pit stop does not count as serving')
-  check(has(at(2, 0), 'PIT NOW'), 'penalty: 0 laps left and not served')
+  check(has(at(2, 3, false, 80), '2 LAPS LEFT'), 'penalty: a pit stop does not count as serving')
+  check(not has(at(2, 0), 'DRIVE-THROUGH'), 'penalty: nothing asked at 0')
   check(not has(at(0, 0), 'DRIVE-THROUGH'), 'penalty: cleared by the game')
 end
 
