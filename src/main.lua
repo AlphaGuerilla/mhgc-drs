@@ -7,7 +7,7 @@
 -- extension/internal/lua-sdk/ac_online_script/lib.lua. Anything that may be missing is
 -- called through `has()` so an older CSP falls back instead of crashing.
 
-local VERSION = '0.3.1'
+local VERSION = '0.3.3'
 
 local Z = require('drs_zones')
 local R = require('drs_rules')
@@ -31,7 +31,7 @@ local cfg = ac.configValues({
   lockPolarity = 'true',  -- true | false : value of physics.allowCarDRS() that blocks DRS
   zones = '',             -- override: 'det,start,end;det,start,end' (spline 0..1); empty = drs_zones.ini
   skipZones = '',         -- names to ignore, e.g. 'ZONE_0'
-  hudY = 0.06,            -- HUD vertical position as share of screen height
+  hudY = 0.0,             -- HUD vertical position as share of screen height (0 = right below the game clock)
   jumpGuard = true,       -- warn before an accidental jump start (race start)
   jumpWarnKmh = 1.0,      -- speed before the start that triggers the warning
   debug = false,          -- extra HUD lines and log
@@ -126,6 +126,32 @@ local function toSessionS(localMs)
 end
 local function nowS() return sim.currentSessionTime / 1000 end
 
+-- ------------------------------------------------------------------ decision trace (log only)
+-- Every client logs every car's crossings and decisions, so two drivers' logs can be compared.
+-- Cars are named by server slot (sessionID): car indices differ between clients (own car = 0).
+local function slot(carIndex)
+  if carIndex == nil then return '-' end
+  local ok, id = pcall(function() return ac.getCar(carIndex).sessionID end)
+  return (ok and id ~= nil) and ('s' .. tostring(id)) or ('i' .. tostring(carIndex))
+end
+
+local traced = {}   -- [car index] = last logged decision
+local function traceDecisions(carIndex, zone, lap, src, t)
+  log('crossing %s zone %d lap %d src %s t %.3f', slot(carIndex), zone, lap, src, t)
+  -- One crossing can change the decision of a car behind it, so check them all.
+  for idx = 0, sim.carsCount - 1 do
+    local r = engine:right(idx)
+    if r then
+      local text = ('zone %d lap %d gap %s ahead %s -> %s (%s)'):format(r.zone, r.lap,
+        r.gap and ('%.3f'):format(r.gap) or '-', slot(r.ahead), r.granted and 'RIGHT' or 'no right', r.reason or '')
+      if traced[idx] ~= text then
+        traced[idx] = text
+        log('decision %s %s', slot(idx), text)
+      end
+    end
+  end
+end
+
 -- ------------------------------------------------------------------ online events
 local scriptCars = {}   -- [car index] = version string (cars that run this script)
 
@@ -139,6 +165,7 @@ local sendCrossing = ac.OnlineEvent({
   scriptCars[sender.index] = scriptCars[sender.index] or '?'
   engine:onDetection(sender.index, msg.zone, msg.t / 1000, { lap = msg.lap, src = 'self',
     enabled = sim.leaderLapCount >= cfg.startAfterLaps })
+  traceDecisions(sender.index, msg.zone, msg.lap, 'self', msg.t / 1000)
 end)
 
 local sendHello = ac.OnlineEvent({
@@ -186,6 +213,7 @@ local function onCrossing(carIndex, zone, sessionS)
   local info = { lap = c.lapCount, inPit = c.isInPitlane, enabled = enabled,
                  src = carIndex == 0 and 'self' or 'observed' }
   local r = engine:onDetection(carIndex, zone, sessionS, info)
+  traceDecisions(carIndex, zone, c.lapCount, info.src, sessionS)
   if carIndex == 0 then
     sendCrossing({ zone = zone, lap = c.lapCount, t = math.floor(sessionS * 1000 + 0.5) })
     if r then
@@ -379,6 +407,60 @@ local function hudState()
   return 'off', 'DRS'
 end
 
+-- The game shows a penalty only as a black and white flag. Say in words what it wants.
+-- Read only: the server gives and clears the penalty. nil when there is none.
+local penaltySeen, penaltyServedUntil = nil, 0
+local function readPenalty()
+  local ok, kind, param = pcall(function()
+    local c = ac.getCar(0)
+    return c.currentPenaltyType, c.currentPenaltyParameter
+  end)
+  if not ok or kind == nil then return 0, 0 end
+  return tonumber(kind) or 0, tonumber(param) or 0
+end
+
+local function penaltyText(kind, param)
+  local P = ac.PenaltyType
+  if kind == nil or kind == 0 then
+    -- The flag alone also tells: ReturnToPits is the black and white penalty flag.
+    local ok, shown = pcall(function() return ac.FlagType ~= nil and sim.raceFlagType == ac.FlagType.ReturnToPits end)
+    return ok and shown and 'PENALTY: DRIVE THROUGH THE PITS' or nil
+  end
+  if kind == P.MandatoryPits then
+    if param > 1 then return ('DRIVE-THROUGH: %d LAPS LEFT'):format(param) end
+    return 'DRIVE-THROUGH: PIT THIS LAP'
+  elseif kind == P.TeleportToPits then return ('PENALTY: HELD IN PITS %d S'):format(math.max(param, 0))
+  elseif kind == P.SlowDown then return 'PENALTY: LIFT OFF THE THROTTLE'
+  elseif kind == P.BlackFlag then return 'BLACK FLAG' end
+  return 'PENALTY'
+end
+
+local function watchPenalty()
+  local kind, param = readPenalty()
+  local key = kind .. '/' .. param
+  if penaltySeen ~= nil and key ~= penaltySeen then
+    local flag = nil
+    pcall(function() flag = sim.raceFlagType end)
+    log('penalty: type %d, parameter %d, flag %s, lap %d (was %s)', kind, param, tostring(flag), ac.getCar(0).lapCount, penaltySeen)
+    if kind == 0 and penaltySeen:sub(1, 2) == tostring(ac.PenaltyType.MandatoryPits) .. '/' and ac.getCar(0).isInPitlane then
+      penaltyServedUntil = sim.time / 1000 + 5
+    end
+  end
+  penaltySeen = key
+end
+
+local function drawPenalty(size)
+  local text, color = penaltyText(readPenalty()), rgbm(0.8, 0.15, 0.1, 0.95)
+  if text == nil and sim.time / 1000 < penaltyServedUntil then text, color = 'PENALTY SERVED', rgbm(0.1, 0.55, 0.2, 0.95) end
+  if text == nil then return end
+  local w, h = 560, 54
+  local x, y = (size.x - w) / 2, size.y * 0.2
+  ui.drawRectFilled(vec2(x, y), vec2(x + w, y + h), color, 8)
+  ui.pushFont(ui.Font.Title)
+  ui.drawTextClipped(text, vec2(x, y), vec2(x + w, y + h), rgbm(1, 1, 1, 1), vec2(0.5, 0.5))
+  ui.popFont()
+end
+
 local function drawJumpWarning(size)
   local w, h = 520, 90
   local x, y = (size.x - w) / 2, size.y * 0.32
@@ -392,8 +474,11 @@ end
 function script.drawUI()
   local size = ac.getUI().windowSize
   if jumpWarning then drawJumpWarning(size) end
+  watchPenalty()
+  drawPenalty(size)
   local w, h = 230, 40
-  local x, y = (size.x - w) / 2, size.y * cfg.hudY
+  -- The game clock ends 25 px from the top (measured 28.12. at 5120 x 1440), so never higher than 31 px.
+  local x, y = (size.x - w) / 2, math.max(31, size.y * cfg.hudY)
   local state, label = hudState()
   ui.drawRectFilled(vec2(x, y), vec2(x + w, y + h), COLORS[state], 6)
   ui.pushFont(ui.Font.Title)

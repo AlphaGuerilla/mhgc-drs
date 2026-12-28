@@ -30,13 +30,16 @@ local function run(opts)
   env.vec2 = function(x, y) return { x = x, y = y } end
   env.rgbm = function(r, g, b, m) return { r, g, b, m } end
   env.ui = setmetatable({ Font = { Title = 6 } }, { __index = function() return function() end end })
+  local texts = {}
+  env.ui.drawTextClipped = function(s) texts[#texts + 1] = s end
   env.script = {}
   local ini = { get = function(_, s, k, d)
     local z = zonesIni[s]; if not z then return d end
     return ({ DETECTION = z[1], START = z[2], END = z[3] })[k] or d end }
   env.ac = {
     SessionType = { Practice = 1, Qualify = 2, Race = 3 },
-    PenaltyType = { SlowDown = 3, TeleportToPits = 2, BlackFlag = 4 },
+    FlagType = { None = 0, ReturnToPits = 8 },
+    PenaltyType = { None = 0, MandatoryPits = 1, SlowDown = 3, TeleportToPits = 2, BlackFlag = 4 },
     StructItem = setmetatable({}, { __index = function() return function() return 'x' end end }),
     configValues = function(layout)
       local out = {}
@@ -116,7 +119,7 @@ local function run(opts)
   end
 
   return { closes = function() return closes end, step = step, cars = cars, logs = logs, lockCalls = lockCalls, penalties = penalties,
-           sent = sent, sim = simState, sessionCbs = sessionCbs }
+           sent = sent, texts = texts, ui = function() for i = #texts, 1, -1 do texts[i] = nil end; env.script.drawUI(); return table.concat(texts, '|') end, eventCbs = eventCbs, sim = simState, sessionCbs = sessionCbs }
 end
 
 -- Imola lap ≈ 90 s: spline speed 1/90 per s. Car 0 follows car 1 by `gap` seconds.
@@ -245,6 +248,47 @@ do
   end
   check(warns == 1, ('jump guard: one warning for creeping (%d)'):format(warns))
   check(jumps == 0, 'jump guard: clean start is not a jump')
+end
+
+-- 10) decision trace: two clients of the same race (own car = index 0 on both) log the same
+--     final decision for the same car, also when the crossing time sent by the car ahead moves
+--     a borderline gap from 1.02 s (as observed) to 0.98 s (exact).
+do
+  local function client(followerIsOwn)
+    local lead, follow = followerIsOwn and 1 or 0, followerIsOwn and 0 or 1
+    local w = run({ cars = 2, pos = function(i, t) return (t - (i == follow and 1.02 or 0)) / 90 end })
+    w.cars[lead].sessionID, w.cars[follow].sessionID = 4, 7
+    for k = 1, 90 * 60 do w.step(1 / 60, false) end
+    return w
+  end
+  local function last(w, who)
+    local out; for _, l in ipairs(w.logs) do if l:find('decision ' .. who, 1, true) then out = l end end
+    return out or ''
+  end
+  local a, b = client(true), client(false)
+  check(last(a, 's7'):find('gap 1.020 ahead s4 -> no right', 1, true), 'trace: follower logs its own decision by slot')
+  check(last(a, 's7') == last(b, 's7'), 'trace: both clients log the same decision')
+  local t
+  for _, l in ipairs(a.logs) do t = tonumber(l:match('crossing s4 zone 1 lap 3 src observed t ([%d.]+)')) or t end
+  a.eventCbs[1](a.cars[1], { zone = 1, lap = 3, t = math.floor((t + 0.04) * 1000 + 0.5) })
+  check(last(a, 's7'):find('gap 0.980 ahead s4 -> RIGHT', 1, true), 'trace: a late exact time that flips the decision is logged')
+end
+
+-- 11) penalty banner: says what the black and white flag means, counts down, confirms and logs
+do
+  local w = run({ cars = 2 })
+  check(not w.ui():find('DRIVE-THROUGH', 1, true), 'penalty: nothing shown without the car fields')
+  local c = w.cars[0]
+  c.currentPenaltyType, c.currentPenaltyParameter = 1, 3
+  check(w.ui():find('DRIVE-THROUGH: 3 LAPS LEFT', 1, true), 'penalty: drive-through with laps left')
+  c.currentPenaltyParameter = 1
+  check(w.ui():find('DRIVE-THROUGH: PIT THIS LAP', 1, true), 'penalty: last lap')
+  c.currentPenaltyType, c.currentPenaltyParameter, c.isInPitlane = 0, 0, true
+  check(w.ui():find('PENALTY SERVED', 1, true), 'penalty: served in the pit lane')
+  local n = 0; for _, l in ipairs(w.logs) do if l:find('penalty: type', 1, true) then n = n + 1 end end
+  check(n == 3, 'penalty: every change is logged once')
+  w.sim.time, w.sim.raceFlagType = w.sim.time + 10000, 8
+  check(w.ui():find('PENALTY: DRIVE THROUGH THE PITS', 1, true), 'penalty: flag alone is enough')
 end
 
 print(failures == 0 and 'ALL OK' or (failures .. ' FAILED'))
