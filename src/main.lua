@@ -7,12 +7,13 @@
 -- extension/internal/lua-sdk/ac_online_script/lib.lua. Anything that may be missing is
 -- called through `has()` so an older CSP falls back instead of crashing.
 
-local VERSION = '0.3.5'
+local VERSION = '0.3.6'
 
 local Z = require('drs_zones')
 local R = require('drs_rules')
 local P = require('drs_policy')
 local G = require('start_guard')
+local A = require('auto_drs')
 
 -- ------------------------------------------------------------------ config
 -- Keys in the [SCRIPT_...] section (lowerCamelCase as the CSP docs advise).
@@ -34,6 +35,7 @@ local cfg = ac.configValues({
   hudY = 0.0,             -- HUD vertical position as share of screen height (0 = right below the game clock)
   jumpGuard = true,       -- warn before an accidental jump start (race start)
   jumpWarnKmh = 1.0,      -- speed before the start that triggers the warning
+  autoDrs = true,         -- drivers may switch on automatic opening for themselves (off until they do)
   debug = false,          -- extra HUD lines and log
 })
 
@@ -294,6 +296,18 @@ end
 local message, messageUntil = nil, 0
 local function show(text, seconds) message, messageUntil = text, nowS() + (seconds or 4) end
 
+-- Automatic DRS: each driver's own switch, off by default, remembered on that driver's PC.
+local auto = A.new()
+local autoStore = nil
+pcall(function() autoStore = ac.storage('mhgcAutoDrs', false) end)
+local autoOn = false
+pcall(function() autoOn = cfg.autoDrs and autoStore ~= nil and autoStore:get() == true end)
+local function setAuto(on)
+  autoOn = on
+  pcall(function() autoStore:set(on) end)
+  log('automatic DRS switched %s by the driver', on and 'on' or 'off')
+end
+
 local prevZone = nil
 local prevOpen = false
 local jumpWarning = false
@@ -348,6 +362,17 @@ function script.update(dt)
 
   local allowed = (zone ~= nil) and not car.isInPitlane and engine:allowed(0, zone)
   local open = car.drsActive
+  if cfg.autoDrs and api.setDRS then
+    local before = auto.count
+    local press = auto:update({ t = sim.time / 1000, on = autoOn, zone = not car.isInPitlane and zone or nil, allowed = allowed, open = open,
+      gas = car.gas or 0, brake = car.brake or 0, sideG = car.acceleration and car.acceleration.x or 99, kmh = car.speedKmh or 0 })
+    if press == 'open' then pcall(ac.setDRS, true)
+    elseif press == 'close' then pcall(ac.setDRS, false) end
+    if auto.count ~= before then
+      log('automatic DRS opened: zone %s, lap %d, spline %.3f, %.0f km/h, %.2f g, press %d', tostring(zone), car.lapCount, car.splinePosition,
+        car.speedKmh or 0, car.acceleration and car.acceleration.x or 0, auto.presses)
+    end
+  end
   if open ~= prevOpen then
     if cfg.debug then
       log('DRS %s: zone %s, allowed %s, session %s, lap %d', open and 'opened' or 'closed',
@@ -481,6 +506,21 @@ local function drawJumpWarning(size)
   ui.popFont()
 end
 
+-- The switch shows only while the car stands still, so it is never in the way when driving.
+local function drawAutoSwitch(x, y, w)
+  local car = ac.getCar(0)
+  if not cfg.autoDrs or not api.setDRS or #zones == 0 or car == nil or (car.speedKmh or 0) > 2 then return y end
+  local tts = tonumber(sim.timeToSessionStart) or 0
+  if engine.session == 'race' and tts > 0 and tts < 15000 then return y end      -- lights soon: nothing to click
+  local p1, p2 = vec2(x, y), vec2(x + w, y + 26)
+  local m = ui.mousePos()
+  local over = m ~= nil and m.x >= p1.x and m.x <= p2.x and m.y >= p1.y and m.y <= p2.y
+  ui.drawRectFilled(p1, p2, over and COLORS.open or COLORS.off, 4)
+  ui.drawTextClipped(autoOn and 'AUTO DRS: ON  (click)' or 'AUTO DRS: OFF  (click)', p1, p2, COLORS.text, vec2(0.5, 0.5))
+  if over and ui.mouseClicked() then setAuto(not autoOn) end
+  return y + 30
+end
+
 function script.drawUI()
   local size = ac.getUI().windowSize
   if jumpWarning then drawJumpWarning(size) end
@@ -494,7 +534,9 @@ function script.drawUI()
   ui.pushFont(ui.Font.Title)
   ui.drawTextClipped(label, vec2(x, y), vec2(x + w, y + h), COLORS.text, vec2(0.5, 0.5))
   ui.popFont()
+  if autoOn then ui.drawTextClipped('AUTO', vec2(x + w + 6, y), vec2(x + w + 60, y + h), COLORS.text, vec2(0, 0.5)) end
   local line = y + h + 4
+  line = drawAutoSwitch(x, line, w)
   local r = engine:right(0)
   if r and r.gap and engine.session == 'race' then
     ui.drawTextClipped(('gap %+.3f s at detection'):format(r.gap), vec2(x, line), vec2(x + w, line + 16), COLORS.dim, vec2(0.5, 0))

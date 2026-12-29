@@ -12,7 +12,7 @@ local function run(opts)
   local cars, simState = {}, nil
   local crossingCbs, eventCbs, sessionCbs = {}, {}, {}
   local lockCalls, penalties, sent = {}, {}, {}
-  local closes = 0
+  local closes, opens = 0, 0
   local lastPress = -1e9
   -- physical DRS model for car 0: available in a zone unless locked; polarity per opts.blockValue
   local blockValue = opts.blockValue
@@ -32,6 +32,9 @@ local function run(opts)
   env.ui = setmetatable({ Font = { Title = 6 } }, { __index = function() return function() end end })
   local texts = {}
   env.ui.drawTextClipped = function(s) texts[#texts + 1] = s end
+  local mouse = { x = -1, y = -1, click = false }
+  env.ui.mousePos = function() return mouse end
+  env.ui.mouseClicked = function() local c = mouse.click; mouse.click = false; return c end
   env.script = {}
   local ini = { get = function(_, s, k, d)
     local z = zonesIni[s]; if not z then return d end
@@ -47,6 +50,8 @@ local function run(opts)
       for k, v in pairs(opts.cfg or {}) do out[k] = v end
       return out
     end,
+    storage = function(key, default) local store = opts.store or {}; opts.store = store
+      return { get = function() if store[key] == nil then return default end return store[key] end, set = function(_, v) store[key] = v end } end,
     log = function(s) logs[#logs + 1] = s end,
     warn = function(s) logs[#logs + 1] = 'W ' .. s end,
     getSim = function() return simState end,
@@ -62,7 +67,7 @@ local function run(opts)
     sendChatMessage = function() return true end,
   }
   if not opts.noClose then
-    env.ac.setDRS = function(v) if not v then cars[0].drsActive = false; closes = closes + 1 end end
+    env.ac.setDRS = function(v) if not v then cars[0].drsActive = false; closes = closes + 1 elseif cars[0].drsAvailable then cars[0].drsActive = true; opens = opens + 1 end end
   end
   if opts.noLock then
     env.physics = { allowed = function() return true end, setCarPenalty = function(t, p) penalties[#penalties + 1] = { t, p } end }
@@ -118,7 +123,7 @@ local function run(opts)
     S.drawUI()
   end
 
-  return { closes = function() return closes end, step = step, cars = cars, logs = logs, lockCalls = lockCalls, penalties = penalties,
+  return { mouse = mouse, opens = function() return opens end, closes = function() return closes end, step = step, cars = cars, logs = logs, lockCalls = lockCalls, penalties = penalties,
            sent = sent, texts = texts, ui = function() for i = #texts, 1, -1 do texts[i] = nil end; env.script.drawUI(); return table.concat(texts, '|') end, eventCbs = eventCbs, sim = simState, sessionCbs = sessionCbs }
 end
 
@@ -300,6 +305,26 @@ do
   check(has(at(2, 3, false, 80), '2 LAPS LEFT'), 'penalty: a pit stop does not count as serving')
   check(not has(at(2, 0), 'DRIVE-THROUGH'), 'penalty: nothing asked at 0')
   check(not has(at(0, 0), 'DRIVE-THROUGH'), 'penalty: cleared by the game')
+end
+
+-- 12) automatic DRS: off by default, the driver's own click switches it on, it never opens without
+--     a right, it is remembered, and the organiser can forbid it.
+do
+  local function flat(w) local c = w.cars[0]; c.gas, c.brake, c.speedKmh, c.acceleration = 1, 0, 220, { x = 0.3, y = 0, z = 0 } end
+  local function lap(w, laps) flat(w); for k = 1, 90 * 60 * laps do w.step(1 / 60, false) end end
+  local store = {}
+  local w = run({ api = 'club', pos = racePos(0.6), store = store }); lap(w, 2)
+  check(w.opens() == 0, 'auto: off by default, nothing opens by itself')
+  check(not w.ui():find('AUTO', 1, true), 'auto: switch hidden while driving')
+  w.cars[0].speedKmh = 0
+  check(w.ui():find('AUTO DRS: OFF', 1, true), 'auto: switch shown when standing still')
+  w.mouse.x, w.mouse.y, w.mouse.click = 960, 85, true; w.ui()
+  check(w.ui():find('AUTO DRS: ON', 1, true) and store.mhgcAutoDrs == true, 'auto: a click switches it on and is stored')
+  lap(w, 2); check(w.opens() >= 1 and w.opens() <= 3, ('auto: right < 1 s opens once per zone (%d)'):format(w.opens()))
+  local w2 = run({ api = 'club', pos = racePos(2.5), store = store }); lap(w2, 2)
+  check(w2.opens() == 0 and w2.closes() == 0, 'auto: no right, no attempt at all')
+  local w3 = run({ api = 'club', pos = racePos(0.6), store = store, cfg = { autoDrs = false } }); lap(w3, 2); w3.cars[0].speedKmh = 0
+  check(w3.opens() == 0 and not w3.ui():find('AUTO', 1, true), 'auto: organiser can forbid it')
 end
 
 print(failures == 0 and 'ALL OK' or (failures .. ' FAILED'))

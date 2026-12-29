@@ -393,5 +393,69 @@ test('notify mode never penalises and never locks', function()
   end
 end)
 
+-- ---------------------------------------------------------------- automatic DRS
+local A = require('auto_drs')
+local function feed(a, o)
+  local s = { t = 0, on = true, zone = 1, allowed = true, open = false, gas = 1, brake = 0, sideG = 0.3, kmh = 200 }
+  for k, v in pairs(o) do s[k] = v end
+  return a:update(s)
+end
+
+test('auto: opens once the conditions have held', function()
+  local a = A.new()
+  eq(feed(a, { t = 1 }), nil); eq(feed(a, { t = 1.05 }), nil)
+  eq(feed(a, { t = 1.11 }), 'open')
+  eq(feed(a, { t = 1.12 }), nil, 'one press'); eq(feed(a, { t = 1.13, open = true }), nil)
+  eq(a.count, 1)
+end)
+
+test('auto: off, no right, cornering, part throttle, braking or slow = no press', function()
+  for _, o in ipairs({ { on = false }, { allowed = false }, { sideG = -1.2 }, { gas = 0.9 }, { brake = 0.1 }, { kmh = 40 }, { zone = false } }) do
+    local a = A.new()
+    for i = 0, 200 do
+      local s = { t = i * 0.02 }; for k, v in pairs(o) do s[k] = v end
+      local z = s.zone; if z == false then s.zone = nil end
+      local r
+      if z == false then r = a:update({ t = s.t, on = true, zone = nil, allowed = true, open = false, gas = 1, brake = 0, sideG = 0, kmh = 200 }) else r = feed(a, s) end
+      eq(r, nil)
+    end
+  end
+end)
+
+test('auto: waits until the car is straight', function()
+  local a = A.new()
+  for i = 0, 20 do eq(feed(a, { t = i * 0.05, sideG = -2.0 }), nil) end
+  eq(feed(a, { t = 1.1, sideG = -0.8 }), nil); eq(feed(a, { t = 1.21, sideG = -0.7 }), 'open')
+end)
+
+test('auto: closes on the brake and does not reopen in the same zone', function()
+  local a = A.new()
+  feed(a, { t = 0 }); feed(a, { t = 0.2 }); feed(a, { t = 0.25, open = true })
+  eq(feed(a, { t = 5, open = true, brake = 0.3 }), 'close')
+  for i = 0, 50 do eq(feed(a, { t = 6 + i * 0.1 }), nil, 'same zone') end
+  feed(a, { t = 20, zone = 2 }); eq(feed(a, { t = 20.2, zone = 2 }), 'open', 'next zone')
+end)
+
+test('auto: respects the driver closing it, and closes its own opening after the zone', function()
+  local a = A.new()
+  feed(a, { t = 0 }); feed(a, { t = 0.2 }); feed(a, { t = 0.25, open = true })
+  eq(feed(a, { t = 2 }), 'close', 'request released'); eq(feed(a, { t = 3 }), nil)
+  local b = A.new()
+  feed(b, { t = 0 }); feed(b, { t = 0.2 }); feed(b, { t = 0.25, open = true })
+  eq(b:update({ t = 4, on = true, zone = nil, allowed = false, open = true, gas = 1, brake = 0, sideG = 0, kmh = 250 }), 'close')
+end)
+
+test('auto: a manual opening is left alone', function()
+  local a = A.new()
+  feed(a, { t = 0, open = true })
+  eq(feed(a, { t = 1, open = true, brake = 0.5 }), nil); eq(a.count, 0)
+end)
+
+test('auto: gives up after five presses without a response', function()
+  local a, n = A.new(), 0
+  for i = 0, 500 do if feed(a, { t = i * 0.02 }) == 'open' then n = n + 1 end end
+  eq(n, 5)
+end)
+
 print(('%d passed, %d failed'):format(passed, failed))
 os.exit(failed == 0 and 0 or 1)
