@@ -7,7 +7,7 @@
 -- extension/internal/lua-sdk/ac_online_script/lib.lua. Anything that may be missing is
 -- called through `has()` so an older CSP falls back instead of crashing.
 
-local VERSION = '0.3.6'
+local VERSION = '0.3.7'
 
 local Z = require('drs_zones')
 local R = require('drs_rules')
@@ -128,6 +128,26 @@ local function toSessionS(localMs)
 end
 local function nowS() return sim.currentSessionTime / 1000 end
 
+-- A driver who joins in the middle of a race gets a session clock that is off by a whole number
+-- of seconds (club race 29.12.: 180.0 s behind everyone else). A message is under a second old
+-- when it arrives, so a bigger difference is the sender's clock, not the network.
+local function senderTime(tMs)
+  local t = tMs / 1000
+  local off = nowS() - t
+  if math.abs(off) > 10 then t = t + math.floor(off + 0.5) end
+  return t
+end
+
+-- Laps completed by the leader. The sim's own count is capped by the laps seen in this race, so a
+-- count left over from the previous race cannot enable DRS too early.
+local lapsSeen = 0
+local function leaderLaps()
+  if (tonumber(sim.timeToSessionStart) or 0) > 0 then lapsSeen = 0; return 0 end   -- still on the grid
+  local own = ac.getCar(0)
+  if own ~= nil and (own.lapCount or 0) > lapsSeen then lapsSeen = own.lapCount end
+  return math.min(sim.leaderLapCount, lapsSeen)
+end
+
 -- ------------------------------------------------------------------ decision trace (log only)
 -- Every client logs every car's crossings and decisions, so two drivers' logs can be compared.
 -- Cars are named by server slot (sessionID): car indices differ between clients (own car = 0).
@@ -138,6 +158,7 @@ local function slot(carIndex)
 end
 
 local traced = {}   -- [car index] = last logged decision
+local message, messageUntil = nil, 0   -- short HUD message
 local function traceDecisions(carIndex, zone, lap, src, t)
   log('crossing %s zone %d lap %d src %s t %.3f', slot(carIndex), zone, lap, src, t)
   -- One crossing can change the decision of a car behind it, so check them all.
@@ -165,9 +186,11 @@ local sendCrossing = ac.OnlineEvent({
 }, function(sender, msg)
   if sender == nil or sender.index == 0 then return end
   scriptCars[sender.index] = scriptCars[sender.index] or '?'
-  engine:onDetection(sender.index, msg.zone, msg.t / 1000, { lap = msg.lap, src = 'self',
-    enabled = sim.leaderLapCount >= cfg.startAfterLaps })
-  traceDecisions(sender.index, msg.zone, msg.lap, 'self', msg.t / 1000)
+  local t = senderTime(msg.t)
+  if msg.lap > lapsSeen then lapsSeen = msg.lap end
+  engine:onDetection(sender.index, msg.zone, t, { lap = msg.lap, src = 'self',
+    enabled = leaderLaps() >= cfg.startAfterLaps })
+  traceDecisions(sender.index, msg.zone, msg.lap, 'self', t)
 end)
 
 local sendHello = ac.OnlineEvent({
@@ -211,7 +234,7 @@ sendHello({ version = VERSION }, true)
 local function onCrossing(carIndex, zone, sessionS)
   local c = ac.getCar(carIndex)
   if c == nil then return end
-  local enabled = sim.leaderLapCount >= cfg.startAfterLaps
+  local enabled = leaderLaps() >= cfg.startAfterLaps
   local info = { lap = c.lapCount, inPit = c.isInPitlane, enabled = enabled,
                  src = carIndex == 0 and 'self' or 'observed' }
   local r = engine:onDetection(carIndex, zone, sessionS, info)
@@ -255,14 +278,23 @@ end
 -- Session changes: the session type is polled every frame, because at the moment
 -- ac.onSessionStart fires the sim can still report the previous session (seen 10.12.:
 -- practice -> race was logged as "practice").
+-- The second race of an event is the same session with the same type: only the session clock
+-- starts again. Without a reset the rights of race 1 stay in force until the clock passes the
+-- end of race 1 (club race 29.12.: DRS was dead for almost all of race 2).
 local sessionType = sim.raceSessionType
+local lastClock = sim.currentSessionTime
 local function checkSession()
-  if sim.raceSessionType ~= sessionType then
+  local clock = sim.currentSessionTime
+  local restarted = clock < lastClock - 5000
+  lastClock = clock
+  if sim.raceSessionType ~= sessionType or restarted then
     sessionType = sim.raceSessionType
     engine:setSession(sessionKind())
     policy:reset()
     guard:reset()
-    log('session: %s (type %d)', engine.session, sessionType)
+    lapsSeen, traced = 0, {}
+    messageUntil = 0
+    log('session: %s (type %d)%s', engine.session, sessionType, restarted and ', clock started again' or '')
   end
 end
 
@@ -293,7 +325,6 @@ local function closeDRS()
   if api.setCarDRS and api.physicsAllowed then pcall(physics.setCarDRS, 0, false) end
 end
 
-local message, messageUntil = nil, 0
 local function show(text, seconds) message, messageUntil = text, nowS() + (seconds or 4) end
 
 -- Automatic DRS: each driver's own switch, off by default, remembered on that driver's PC.
@@ -335,7 +366,9 @@ function script.update(dt)
   elseif not car.isInPitlane then
     pitLogged = false
   end
-  engine:setLeaderLaps(sim.leaderLapCount)
+  local ll = leaderLaps()
+  if (tonumber(sim.timeToSessionStart) or 0) > 0 then engine.leaderLaps = 0 end
+  engine:setLeaderLaps(ll)
   if not api.crossing then pollCrossings() end
 
   -- Jump-start guard (race start only). The server's START_RULE still decides the penalty.

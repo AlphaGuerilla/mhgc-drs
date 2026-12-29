@@ -80,7 +80,7 @@ local function run(opts)
     }
   end
 
-  local f = assert(loadfile('dist/mhgc_drs.lua'))
+  local f = assert(loadfile(os.getenv('SCRIPT') or 'dist/mhgc_drs.lua'))
   setfenv(f, env)
   f()
   local S = env.script
@@ -124,7 +124,7 @@ local function run(opts)
   end
 
   return { mouse = mouse, opens = function() return opens end, closes = function() return closes end, step = step, cars = cars, logs = logs, lockCalls = lockCalls, penalties = penalties,
-           sent = sent, texts = texts, ui = function() for i = #texts, 1, -1 do texts[i] = nil end; env.script.drawUI(); return table.concat(texts, '|') end, eventCbs = eventCbs, sim = simState, sessionCbs = sessionCbs }
+           sent = sent, texts = texts, ui = function() for i = #texts, 1, -1 do texts[i] = nil end; env.script.drawUI(); return table.concat(texts, '|') end, eventCbs = eventCbs, crossingCbs = crossingCbs, update = S.update, sim = simState, sessionCbs = sessionCbs }
 end
 
 -- Imola lap ≈ 90 s: spline speed 1/90 per s. Car 0 follows car 1 by `gap` seconds.
@@ -275,6 +275,7 @@ do
   check(last(a, 's7') == last(b, 's7'), 'trace: both clients log the same decision')
   local t
   for _, l in ipairs(a.logs) do t = tonumber(l:match('crossing s4 zone 1 lap 3 src observed t ([%d.]+)')) or t end
+  a.sim.currentSessionTime = t * 1000 + 200          -- it arrives 0.2 s after the crossing
   a.eventCbs[1](a.cars[1], { zone = 1, lap = 3, t = math.floor((t + 0.04) * 1000 + 0.5) })
   check(last(a, 's7'):find('gap 0.980 ahead s4 -> RIGHT', 1, true), 'trace: a late exact time that flips the decision is logged')
 end
@@ -325,6 +326,82 @@ do
   check(w2.opens() == 0 and w2.closes() == 0, 'auto: no right, no attempt at all')
   local w3 = run({ api = 'club', pos = racePos(0.6), store = store, cfg = { autoDrs = false } }); lap(w3, 2); w3.cars[0].speedKmh = 0
   check(w3.opens() == 0 and not w3.ui():find('AUTO', 1, true), 'auto: organiser can forbid it')
+end
+
+-- 13) replay of a real club evening (29.12., two races of 11 laps, 9 cars, slots only): race 2 is the
+--     same session, only the clock starts again, and slot 6 joined again in the middle of it with a
+--     clock 180 s behind. File: race, slot, zone, lap, time sent (ms), time received (ms).
+do
+  local ZANDVOORT = { ZONE_1 = { 0.534509, 0.608524, 0.715244 }, ZONE_2 = { 0.78029, 0.904444, 0.0648246 } }
+  local rows = {}
+  for l in io.lines('tests/data/two_races.csv') do
+    local r = {}; for n in l:gmatch('%-?%d+') do r[#r + 1] = tonumber(n) end; rows[#rows + 1] = r
+  end
+  local function replay(me, staleLeader)
+    local w = run({ cars = 9, zones = ZANDVOORT, physicsAllowed = false, lockNoop = true, pos = function() return 0.5 end })
+    local swap = { [0] = me, [me] = 0 }           -- own car is always index 0
+    for i = 0, 8 do w.cars[i].sessionID = swap[i] or i; w.cars[i].lapCount, w.cars[i].speedKmh = 0, 0 end
+    local base, race = 0, 0
+    for _, r in ipairs(rows) do
+      if r[1] ~= race then
+        race, base = r[1], w.sim.time + 60000
+        w.logs[#w.logs + 1] = 'RACE ' .. race
+        w.sim.time, w.sim.currentSessionTime, w.sim.timeToSessionStart = base, 0, 180000
+        w.update(0.01)                                -- the grid; own lap count and leader count still old
+        for i = 0, 8 do w.cars[i].lapCount = 0 end
+        if not staleLeader then w.sim.leaderLapCount = 0 end
+        w.update(0.01)
+        w.sim.timeToSessionStart = -1
+      end
+      w.sim.time, w.sim.currentSessionTime = base + r[6], r[6]
+      local idx = swap[r[2]] or r[2]
+      if not staleLeader and r[4] > w.sim.leaderLapCount then w.sim.leaderLapCount = r[4] end
+      w.cars[idx].lapCount = r[4]
+      w.update(0.01)
+      if idx == 0 then w.crossingCbs[r[3]].cb(0, w.sim.time - (r[6] - r[5]))
+      else w.eventCbs[1](w.cars[idx], { zone = r[3], lap = r[4], t = r[5] }) end
+    end
+    local n, rc, seen = { 0, 0 }, 0, {}
+    for _, l in ipairs(w.logs) do
+      rc = tonumber(l:match('^RACE (%d)')) or rc
+      if rc > 0 then
+        local z, lap = l:match('decision s' .. me .. ' zone (%d) lap (%d+) gap %S+ ahead %S+ %-> RIGHT')
+        local k = z and (rc .. '/' .. z .. '/' .. lap)
+        if k and not seen[k] then seen[k] = true; n[rc] = n[rc] + 1 end
+      end
+    end
+    return n, w
+  end
+  -- What the times themselves say: < 1 s behind the car ahead, leader at 2 laps, clocks lined up.
+  local function truth(me, race)
+    local n = 0
+    for _, r in ipairs(rows) do
+      if r[1] == race and r[2] == me and r[4] >= 0 then
+        local function t(x) return x[5] + (x[6] - x[5] > 10000 and 180000 or 0) end
+        local best, lead
+        for _, o in ipairs(rows) do
+          if o[1] == race and t(o) <= t(r) then
+            if o[4] >= 2 then lead = true end
+            if o[2] ~= me and o[3] == r[3] and (not best or t(o) > best) then best = t(o) end
+          end
+        end
+        if lead and best and t(r) - best < 1000 then n = n + 1 end
+      end
+    end
+    return n
+  end
+  local total = 0
+  for me = 0, 8 do
+    if me ~= 6 then                                   -- slot 6's own log is not ours: its clock changed
+      local n = replay(me)
+      local want1, want2 = truth(me, 1), truth(me, 2)
+      total = total + want2
+      check(n[1] == want1 and n[2] == want2, ('two races, slot %d: rights %d and %d (expected %d and %d)'):format(me, n[1], n[2], want1, want2))
+    end
+  end
+  check(truth(0, 2) == 18 and total >= 40, ('two races: race 2 has rights to lose (slot 0: %d, all: %d)'):format(truth(0, 2), total))
+  local s = replay(0, true)
+  check(s[2] == 18, ('two races: a stale leader lap count does not change race 2 (%d)'):format(s[2]))
 end
 
 print(failures == 0 and 'ALL OK' or (failures .. ' FAILED'))
